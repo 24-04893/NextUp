@@ -53,7 +53,16 @@ def current_user():
     """Return the logged-in student's dict, demo profile, or None."""
     uid = session.get("user_id")
     if uid is not None:
-        return _get_user_store().get_by_id(uid)
+        user = _get_user_store().get_by_id(uid)
+        if user is not None:
+            return user
+        # On Vercel serverless, /tmp/nextup.db may be cold on another instance;
+        # fall back to the signed session profile so tasks still hydrate cleanly.
+        if os.environ.get("VERCEL") and session.get("user_profile"):
+            prof = session.get("user_profile")
+            if isinstance(prof, dict) and prof.get("id") == uid:
+                return prof
+        return None
     if session.get("demo_id"):
         return session.get("demo_user")
     return None
@@ -417,6 +426,8 @@ def auth_signup():
         return jsonify({"ok": False, "error": str(err)}), 409
 
     session["user_id"] = user["id"]
+    session["user_profile"] = user
+    session.pop("vercel_tasks", None)
     return jsonify({"ok": True, "user": user})
 
 
@@ -435,6 +446,8 @@ def auth_login():
         return jsonify({"ok": False, "error": "Invalid name or password."}), 401
 
     session["user_id"] = user["id"]
+    session["user_profile"] = user
+    session.pop("vercel_tasks", None)
     return jsonify({"ok": True, "user": user})
 
 
@@ -442,8 +455,10 @@ def auth_login():
 def auth_logout():
     """Log out the current student or exit demo mode."""
     session.pop("user_id", None)
+    session.pop("user_profile", None)
     session.pop("demo_id", None)
     session.pop("demo_user", None)
+    session.pop("vercel_tasks", None)
     return jsonify({"ok": True})
 
 
