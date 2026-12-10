@@ -9,7 +9,7 @@ Sync guarantees:
 import os
 import tempfile
 import time
-from datetime import date
+from datetime import date, datetime
 
 if __package__:
     from .task import TASK_TYPES, LEGACY_TYPE_MAP, Task
@@ -267,6 +267,7 @@ class TaskManager:
         self.store.delete(task.id)
         if keep_undo:
             self._trash.push(task, time.time() + self.UNDO_WINDOW_S)
+        self.store.save_deleted(task, datetime.now().isoformat(timespec="seconds"))
         return task
 
     def undelete_task(self, task_id):
@@ -277,11 +278,37 @@ class TaskManager:
         task, expiry = entry
         if time.time() > expiry:
             return None
+        self.store.remove_deleted(task.id)
         self._tasks[task.id] = task
         self.store.upsert(task)
         if not task.completed:
             self._insert_open(task, priority_score(task, self.today()))
         return task
+
+    def deleted_tasks(self):
+        """Return all deleted tasks from UndoStack in LIFO order (newest first). O(n)."""
+        return self._trash.to_list_lifo()
+
+    def restore_deleted_task(self, task_id):
+        """Pop a deleted task from UndoStack (two-stack pop_by_id) and restore it. O(n)."""
+        entry = self._trash.pop_by_id(task_id)
+        if entry is None:
+            return None
+        task, _expiry = entry
+        self.store.remove_deleted(task_id)
+        self._tasks[task.id] = task
+        self.store.upsert(task)
+        if not task.completed:
+            self._insert_open(task, priority_score(task, self.today()))
+        if task.id >= self._next_id:
+            self._next_id = task.id + 1
+        return task
+
+    def purge_deleted_task(self, task_id):
+        """Permanently pop a task from UndoStack and remove it from trash storage. O(n)."""
+        entry = self._trash.pop_by_id(task_id)
+        self.store.remove_deleted(task_id)
+        return entry[0] if entry is not None else None
 
     def restore_task(self, task_id):
         """Re-open a completed task and re-insert into heap and AVL. O(log n)."""
@@ -377,6 +404,12 @@ class TaskManager:
                 print(f"[NextUp] skipping a bad task row: {exc}")
                 continue
             self._tasks[task.id] = task
+        # Hydrate UndoStack (stack.py) with persisted deleted tasks in LIFO order.
+        for entry in reversed(self.store.load_deleted()):
+            try:
+                self._trash.push(Task.from_dict(entry), 0.0)
+            except (KeyError, ValueError):
+                continue
         self._next_id = self.store.next_id()
         print(f"[NextUp] loaded {len(self._tasks)} task(s) "
               f"from {os.path.basename(self.store.db_path)}")

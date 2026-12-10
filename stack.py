@@ -28,6 +28,10 @@ class UndoStack:
         """Pop and return the most recently deleted (task, expiry), or None. O(1)."""
         return None if self.is_empty() else self._items.pop()
 
+    def to_list_lifo(self) -> list:
+        """Return tasks from top of stack to bottom (LIFO order). O(n)."""
+        return [item[0] for item in reversed(self._items)]
+
     def pop_by_id(self, task_id: int):
         """Pop the entry matching task_id using a temporary stack to preserve LIFO order. O(n)."""
         aux = []

@@ -20,6 +20,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     completed       INTEGER NOT NULL DEFAULT 0,
     completed_at    TEXT
 );
+CREATE TABLE IF NOT EXISTS deleted_tasks (
+    id              INTEGER PRIMARY KEY,
+    name            TEXT    NOT NULL,
+    subject         TEXT    NOT NULL DEFAULT '',
+    deadline        TEXT    NOT NULL,
+    deadline_time   TEXT,
+    difficulty      INTEGER NOT NULL,
+    estimated_hours REAL    NOT NULL DEFAULT 1.0,
+    task_type       TEXT    NOT NULL DEFAULT 'other',
+    completed       INTEGER NOT NULL DEFAULT 0,
+    completed_at    TEXT,
+    deleted_at      TEXT    NOT NULL DEFAULT ''
+);
 """
 
 
@@ -50,8 +63,14 @@ class TaskStore:
         return cur.fetchone()[0] == 0
 
     def next_id(self) -> int:
-        """Return 1 + max stored id (or 1 if empty). O(log n)."""
-        cur = self._conn.execute("SELECT MAX(id) FROM tasks")
+        """Return 1 + max stored id across active and deleted tasks (or 1 if empty). O(log n)."""
+        cur = self._conn.execute(
+            "SELECT MAX(m) FROM ("
+            "  SELECT MAX(id) AS m FROM tasks "
+            "  UNION ALL "
+            "  SELECT MAX(id) AS m FROM deleted_tasks"
+            ")"
+        )
         top = cur.fetchone()[0]
         return (top or 0) + 1
 
@@ -89,6 +108,60 @@ class TaskStore:
     def delete(self, task_id):
         """Delete one task row by primary key (parameterized). O(1)."""
         self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        self._conn.commit()
+
+    def save_deleted(self, task, deleted_at=""):
+        """Store a deleted task in the deleted_tasks table for later restore. O(1)."""
+        self._conn.execute(
+            "INSERT INTO deleted_tasks (id, name, subject, deadline, deadline_time, "
+            "                           difficulty, estimated_hours, task_type, "
+            "                           completed, completed_at, deleted_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "  name=excluded.name, subject=excluded.subject, "
+            "  deadline=excluded.deadline, deadline_time=excluded.deadline_time, "
+            "  difficulty=excluded.difficulty, "
+            "  estimated_hours=excluded.estimated_hours, "
+            "  task_type=excluded.task_type, completed=excluded.completed, "
+            "  completed_at=excluded.completed_at, deleted_at=excluded.deleted_at",
+            (task.id, task.name, task.subject, task.deadline_str(),
+             task.deadline_time, task.difficulty, task.estimated_hours,
+             task.task_type, 1 if task.completed else 0, task.completed_at,
+             deleted_at))
+        self._conn.commit()
+
+    def load_deleted(self):
+        """Load all deleted task rows ordered most recently deleted first. O(n)."""
+        cur = self._conn.execute(
+            "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+            "       estimated_hours, task_type, completed, completed_at "
+            "FROM deleted_tasks ORDER BY deleted_at DESC, id DESC")
+        return [{"id": r[0], "name": r[1], "subject": r[2],
+                 "deadline": r[3], "deadline_time": r[4],
+                 "difficulty": r[5], "estimated_hours": r[6],
+                 "task_type": r[7], "completed": bool(r[8]),
+                 "completed_at": r[9]} for r in cur.fetchall()]
+
+    def pop_deleted(self, task_id):
+        """Load and remove one deleted task row by id. Returns dict or None. O(1)."""
+        cur = self._conn.execute(
+            "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+            "       estimated_hours, task_type, completed, completed_at "
+            "FROM deleted_tasks WHERE id = ?", (task_id,))
+        r = cur.fetchone()
+        if r is None:
+            return None
+        self._conn.execute("DELETE FROM deleted_tasks WHERE id = ?", (task_id,))
+        self._conn.commit()
+        return {"id": r[0], "name": r[1], "subject": r[2],
+                "deadline": r[3], "deadline_time": r[4],
+                "difficulty": r[5], "estimated_hours": r[6],
+                "task_type": r[7], "completed": bool(r[8]),
+                "completed_at": r[9]}
+
+    def remove_deleted(self, task_id):
+        """Delete one row from deleted_tasks without returning it. O(1)."""
+        self._conn.execute("DELETE FROM deleted_tasks WHERE id = ?", (task_id,))
         self._conn.commit()
 
     def close(self):

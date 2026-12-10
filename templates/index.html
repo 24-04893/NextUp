@@ -4161,6 +4161,33 @@
                             {% endfor %}
                         </ul>
                     {% endif %}
+
+                    <!-- RECENTLY DELETED LIST -->
+                    {% if deleted_tasks %}
+                        <div class="section-head" style="margin-top:6px;">
+                            <h2 class="section-title">Recently Deleted</h2>
+                            <span class="section-sub">{{ deleted_tasks|length }} in trash</span>
+                        </div>
+                        <ul class="done-list">
+                            {% for t in deleted_tasks %}
+                                <li>
+                                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                        <span class="done-name">{{ t.name }}</span>
+                                        {% if t.subject %}<span class="subject-pill">{{ t.subject }}</span>{% endif %}
+                                        <span class="done-date">due {{ t.deadline }}{% if t.completed %} &middot; was completed{% endif %}</span>
+                                    </div>
+                                    <div class="done-actions" style="display:flex;gap:6px;">
+                                        <form class="inline-form" action="{{ url_for('restore_deleted', task_id=t.id) }}" method="post">
+                                            <button type="submit" class="linkbtn linkbtn-muted">Restore</button>
+                                        </form>
+                                        <form class="inline-form" action="{{ url_for('purge_deleted', task_id=t.id) }}" method="post">
+                                            <button type="submit" class="linkbtn linkbtn-danger">Delete Forever</button>
+                                        </form>
+                                    </div>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    {% endif %}
                 </div>
 
                 <!-- RIGHT SIDEBAR COLUMN (ADD TASK, INTERACTIVE MASCOT & WORKSPACE TOOLS) -->

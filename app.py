@@ -76,13 +76,23 @@ def current_manager():
         mgr = TaskManager(user_db, legacy_json="")
         _user_managers[user_db] = mgr
     # On Vercel serverless, /tmp is ephemeral across instances; hydrate from signed session cookie if empty.
-    if os.environ.get("VERCEL") and not mgr.store.load_tasks() and session.get("vercel_tasks"):
+    if os.environ.get("VERCEL") and not mgr.store.load_tasks() and not mgr.store.load_deleted() and session.get("vercel_tasks"):
         try:
             raw = zlib.decompress(base64.b64decode(session["vercel_tasks"]))
-            items = json.loads(raw.decode("utf-8"))
-            if isinstance(items, list) and items:
-                for d in items:
-                    mgr.store.upsert(Task.from_dict(d))
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                items = parsed.get("tasks", [])
+                deleted_items = parsed.get("deleted", [])
+            elif isinstance(parsed, list):
+                items = parsed
+                deleted_items = []
+            else:
+                items, deleted_items = [], []
+            for d in items:
+                mgr.store.upsert(Task.from_dict(d))
+            for d in deleted_items:
+                mgr.store.save_deleted(Task.from_dict(d))
+            if items or deleted_items:
                 mgr = TaskManager(user_db, legacy_json="")
                 _user_managers[user_db] = mgr
         except Exception:
@@ -97,7 +107,12 @@ def _no_cache_for_dynamic_views(response):
         try:
             mgr = current_manager()
             tasks = mgr.store.load_tasks()
-            payload = json.dumps([t.to_dict() for t in tasks], separators=(",", ":")).encode("utf-8")
+            deleted = mgr.store.load_deleted()
+            payload = json.dumps(
+                {"tasks": [t.to_dict() for t in tasks],
+                 "deleted": deleted},
+                separators=(",", ":"),
+            ).encode("utf-8")
             encoded = base64.b64encode(zlib.compress(payload, level=6)).decode("ascii")
             if len(encoded) < 3400:
                 session["vercel_tasks"] = encoded
@@ -535,6 +550,7 @@ def index():
         tasks=decorate(views["by_priority"], today),          # highest score first
         sorted_list=decorate(views["sorted_list"], today),    # earliest deadline first
         completed=decorate(views["completed"], today),
+        deleted_tasks=decorate(mgr.deleted_tasks(), today),
         status=mgr.status(),
         today=today,
         chips=chips,
@@ -654,6 +670,28 @@ def restore(task_id):
         flash("Nothing to restore (unknown id, or already open).", "error")
     else:
         flash(f"Restored '{task.name}' -- it is back in the lists.", "ok")
+    return redirect(url_for("index"))
+
+
+@app.route("/restore-deleted/<int:task_id>", methods=["POST"])
+def restore_deleted(task_id):
+    """Restore a deleted task from Recently Deleted back to the dashboard."""
+    task = current_manager().restore_deleted_task(task_id)
+    if task is None:
+        flash("Nothing to restore from trash.", "error")
+    else:
+        flash(f"Restored '{task.name}' from Recently Deleted.", "ok")
+    return redirect(url_for("index"))
+
+
+@app.route("/purge-deleted/<int:task_id>", methods=["POST"])
+def purge_deleted(task_id):
+    """Permanently delete a task from Recently Deleted."""
+    task = current_manager().purge_deleted_task(task_id)
+    if task is None:
+        flash("Nothing to remove from trash.", "error")
+    else:
+        flash(f"Permanently removed '{task.name}'.", "ok")
     return redirect(url_for("index"))
 
 

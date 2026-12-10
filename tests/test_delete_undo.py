@@ -94,3 +94,41 @@ def test_avl_valid_after_delete(tm):
     tm.delete_task(victim)
     assert tm._avl.is_avl()                         # rebalancing held
     assert sum(1 for t in tm._avl.inorder()) == len(tm._heap)   # heap AVL sizes agree
+
+
+def test_persistent_restore_deleted_task_and_purge(tm, client):
+    task, _ = tm.add_task("Trash Me", "CpE 411", (tm.today() + timedelta(days=2)).isoformat(), 3)
+    tm.delete_task(task.id)
+    assert any(t.id == task.id for t in tm.deleted_tasks())
+    restored = tm.restore_deleted_task(task.id)
+    assert restored is not None and restored.id == task.id
+    heap, avl, db = _ids(tm)
+    assert task.id in heap and task.id in avl and task.id in db
+    assert not any(t.id == task.id for t in tm.deleted_tasks())
+
+    # Route flow: delete -> appears in Recently Deleted -> restore-deleted -> back in schedule
+    client.post(
+        "/add",
+        data={
+            "name": "Route Trash Task",
+            "subject": "CpE 412",
+            "deadline": tm.today().isoformat(),
+            "difficulty": "2",
+            "estimated_hours": "1",
+            "task_type": "assignment",
+        },
+        follow_redirects=True,
+    )
+    tasks = client.get("/api/tasks").get_json()["tasks"]
+    tid = tasks[0]["id"]
+    client.post(f"/delete/{tid}", follow_redirects=True)
+    html_deleted = client.get("/").get_data(as_text=True)
+    assert "Recently Deleted" in html_deleted
+    assert f"/restore-deleted/{tid}" in html_deleted
+    client.post(f"/restore-deleted/{tid}", follow_redirects=True)
+    assert len(client.get("/api/tasks").get_json()["tasks"]) == 1
+
+    # Purge permanently removes from Recently Deleted
+    client.post(f"/delete/{tid}", follow_redirects=True)
+    client.post(f"/purge-deleted/{tid}", follow_redirects=True)
+    assert "Recently Deleted" not in client.get("/").get_data(as_text=True)
