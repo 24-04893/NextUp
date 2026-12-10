@@ -6,6 +6,41 @@ import json
 import os
 import sqlite3
 import tempfile
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+try:
+    import psycopg2
+except ImportError:  # pragma: no cover - optional locally when using SQLite
+    psycopg2 = None
+
+
+def _postgres_dsn(db_path=None):
+    """Return a clean libpq PostgreSQL DSN when configured for cloud deployment.
+
+    Unit tests pass temporary paths like `unit.db` / `routes.db`; only `None`
+    or `nextup*.db` names route to Postgres so local test suites stay isolated.
+    """
+    if psycopg2 is None:
+        return None
+    if db_path is not None:
+        base = os.path.basename(str(db_path))
+        if not base.startswith("nextup"):
+            return None
+    raw = (
+        os.environ.get("POSTGRES_URL_NON_POOLING")
+        or os.environ.get("POSTGRES_URL")
+        or os.environ.get("DATABASE_URL")
+        or ""
+    ).strip()
+    if not raw:
+        return None
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://"):]
+    parsed = urlparse(raw)
+    kept_qs = [(k, v) for k, v in parse_qsl(parsed.query) if k not in ("supa", "pgbouncer")]
+    if not any(k == "sslmode" for k, _ in kept_qs):
+        kept_qs.append(("sslmode", "require"))
+    return urlunparse(parsed._replace(query=urlencode(kept_qs)))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -36,8 +71,41 @@ CREATE TABLE IF NOT EXISTS deleted_tasks (
 """
 
 
+PG_TASK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS nextup_tasks (
+    owner_key       TEXT             NOT NULL,
+    id              INTEGER          NOT NULL,
+    name            TEXT             NOT NULL,
+    subject         TEXT             NOT NULL DEFAULT '',
+    deadline        TEXT             NOT NULL,
+    deadline_time   TEXT,
+    difficulty      INTEGER          NOT NULL,
+    estimated_hours DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    task_type       TEXT             NOT NULL DEFAULT 'other',
+    completed       INTEGER          NOT NULL DEFAULT 0,
+    completed_at    TEXT,
+    PRIMARY KEY (owner_key, id)
+);
+CREATE TABLE IF NOT EXISTS nextup_deleted_tasks (
+    owner_key       TEXT             NOT NULL,
+    id              INTEGER          NOT NULL,
+    name            TEXT             NOT NULL,
+    subject         TEXT             NOT NULL DEFAULT '',
+    deadline        TEXT             NOT NULL,
+    deadline_time   TEXT,
+    difficulty      INTEGER          NOT NULL,
+    estimated_hours DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    task_type       TEXT             NOT NULL DEFAULT 'other',
+    completed       INTEGER          NOT NULL DEFAULT 0,
+    completed_at    TEXT,
+    deleted_at      TEXT             NOT NULL DEFAULT '',
+    PRIMARY KEY (owner_key, id)
+);
+"""
+
+
 class TaskStore:
-    """SQLite task repository with parameterized queries (SQL injection safe)."""
+    """SQLite / Supabase PostgreSQL task repository with parameterized queries."""
 
     def __init__(self, db_path=None):
         if db_path is None:
@@ -47,13 +115,48 @@ class TaskStore:
             else:
                 db_path = os.path.join(app_dir, "nextup.db")
         self.db_path = db_path
-        # check_same_thread=False allows Flask worker threads to share the connection.
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
-        self._fresh = self._is_fresh_database()
-        self._conn.executescript(SCHEMA)
-        self._conn.commit()
-        if self._fresh:
-            print(f"[NextUp] new database created at {os.path.basename(db_path)}")
+        self._pg_dsn = _postgres_dsn(db_path)
+        self._owner = os.path.splitext(os.path.basename(str(db_path)))[0] or "nextup"
+        if self._pg_dsn:
+            self._pg_conn = None
+            self._pg_connect()
+            self._pg_exec(PG_TASK_SCHEMA, commit=True)
+            self._fresh = False
+            print(f"[NextUp] connected to Supabase PostgreSQL ({self._owner})")
+        else:
+            # check_same_thread=False allows Flask worker threads to share the connection.
+            self._conn = sqlite3.connect(db_path, check_same_thread=False)
+            self._fresh = self._is_fresh_database()
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+            if self._fresh:
+                print(f"[NextUp] new database created at {os.path.basename(db_path)}")
+
+    def _pg_connect(self):
+        if self._pg_conn is not None:
+            try:
+                self._pg_conn.close()
+            except Exception:
+                pass
+        self._pg_conn = psycopg2.connect(self._pg_dsn)
+
+    def _pg_exec(self, sql, params=(), fetch=None, commit=False):
+        for attempt in range(2):
+            try:
+                with self._pg_conn.cursor() as cur:
+                    cur.execute(sql, params)
+                    res = None
+                    if fetch == "one":
+                        res = cur.fetchone()
+                    elif fetch == "all":
+                        res = cur.fetchall()
+                if commit:
+                    self._pg_conn.commit()
+                return res
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                if attempt == 1:
+                    raise
+                self._pg_connect()
 
     def _is_fresh_database(self):
         """True only if the tasks table does not exist yet. O(1)."""
@@ -64,6 +167,17 @@ class TaskStore:
 
     def next_id(self) -> int:
         """Return 1 + max stored id across active and deleted tasks (or 1 if empty). O(log n)."""
+        if self._pg_dsn:
+            row = self._pg_exec(
+                "SELECT MAX(m) FROM ("
+                "  SELECT MAX(id) AS m FROM nextup_tasks WHERE owner_key = %s "
+                "  UNION ALL "
+                "  SELECT MAX(id) AS m FROM nextup_deleted_tasks WHERE owner_key = %s"
+                ") t",
+                (self._owner, self._owner),
+                fetch="one",
+            )
+            return (row[0] or 0) + 1
         cur = self._conn.execute(
             "SELECT MAX(m) FROM ("
             "  SELECT MAX(id) AS m FROM tasks "
@@ -76,18 +190,46 @@ class TaskStore:
 
     def load_tasks(self):
         """Load all task rows as dicts for Task.from_dict(). O(n)."""
-        cur = self._conn.execute(
-            "SELECT id, name, subject, deadline, deadline_time, difficulty, "
-            "       estimated_hours, task_type, completed, completed_at "
-            "FROM tasks ORDER BY id")
+        if self._pg_dsn:
+            rows = self._pg_exec(
+                "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+                "       estimated_hours, task_type, completed, completed_at "
+                "FROM nextup_tasks WHERE owner_key = %s ORDER BY id",
+                (self._owner,),
+                fetch="all",
+            )
+        else:
+            rows = self._conn.execute(
+                "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+                "       estimated_hours, task_type, completed, completed_at "
+                "FROM tasks ORDER BY id").fetchall()
         return [{"id": r[0], "name": r[1], "subject": r[2],
                  "deadline": r[3], "deadline_time": r[4],
                  "difficulty": r[5], "estimated_hours": r[6],
                  "task_type": r[7], "completed": bool(r[8]),
-                 "completed_at": r[9]} for r in cur.fetchall()]
+                 "completed_at": r[9]} for r in rows]
 
     def upsert(self, task):
         """Insert or update one task row (parameterized). O(1)."""
+        if self._pg_dsn:
+            self._pg_exec(
+                "INSERT INTO nextup_tasks (owner_key, id, name, subject, deadline, "
+                "                          deadline_time, difficulty, estimated_hours, "
+                "                          task_type, completed, completed_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT(owner_key, id) DO UPDATE SET "
+                "  name=EXCLUDED.name, subject=EXCLUDED.subject, "
+                "  deadline=EXCLUDED.deadline, deadline_time=EXCLUDED.deadline_time, "
+                "  difficulty=EXCLUDED.difficulty, "
+                "  estimated_hours=EXCLUDED.estimated_hours, "
+                "  task_type=EXCLUDED.task_type, completed=EXCLUDED.completed, "
+                "  completed_at=EXCLUDED.completed_at",
+                (self._owner, task.id, task.name, task.subject, task.deadline_str(),
+                 task.deadline_time, task.difficulty, task.estimated_hours,
+                 task.task_type, 1 if task.completed else 0, task.completed_at),
+                commit=True,
+            )
+            return
         self._conn.execute(
             "INSERT INTO tasks (id, name, subject, deadline, deadline_time, "
             "                   difficulty, estimated_hours, task_type, "
@@ -107,11 +249,38 @@ class TaskStore:
 
     def delete(self, task_id):
         """Delete one task row by primary key (parameterized). O(1)."""
+        if self._pg_dsn:
+            self._pg_exec(
+                "DELETE FROM nextup_tasks WHERE owner_key = %s AND id = %s",
+                (self._owner, task_id),
+                commit=True,
+            )
+            return
         self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         self._conn.commit()
 
     def save_deleted(self, task, deleted_at=""):
         """Store a deleted task in the deleted_tasks table for later restore. O(1)."""
+        if self._pg_dsn:
+            self._pg_exec(
+                "INSERT INTO nextup_deleted_tasks (owner_key, id, name, subject, deadline, "
+                "                                  deadline_time, difficulty, estimated_hours, "
+                "                                  task_type, completed, completed_at, deleted_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT(owner_key, id) DO UPDATE SET "
+                "  name=EXCLUDED.name, subject=EXCLUDED.subject, "
+                "  deadline=EXCLUDED.deadline, deadline_time=EXCLUDED.deadline_time, "
+                "  difficulty=EXCLUDED.difficulty, "
+                "  estimated_hours=EXCLUDED.estimated_hours, "
+                "  task_type=EXCLUDED.task_type, completed=EXCLUDED.completed, "
+                "  completed_at=EXCLUDED.completed_at, deleted_at=EXCLUDED.deleted_at",
+                (self._owner, task.id, task.name, task.subject, task.deadline_str(),
+                 task.deadline_time, task.difficulty, task.estimated_hours,
+                 task.task_type, 1 if task.completed else 0, task.completed_at,
+                 deleted_at),
+                commit=True,
+            )
+            return
         self._conn.execute(
             "INSERT INTO deleted_tasks (id, name, subject, deadline, deadline_time, "
             "                           difficulty, estimated_hours, task_type, "
@@ -132,27 +301,53 @@ class TaskStore:
 
     def load_deleted(self):
         """Load all deleted task rows ordered most recently deleted first. O(n)."""
-        cur = self._conn.execute(
-            "SELECT id, name, subject, deadline, deadline_time, difficulty, "
-            "       estimated_hours, task_type, completed, completed_at "
-            "FROM deleted_tasks ORDER BY deleted_at DESC, id DESC")
+        if self._pg_dsn:
+            rows = self._pg_exec(
+                "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+                "       estimated_hours, task_type, completed, completed_at "
+                "FROM nextup_deleted_tasks WHERE owner_key = %s "
+                "ORDER BY deleted_at DESC, id DESC",
+                (self._owner,),
+                fetch="all",
+            )
+        else:
+            rows = self._conn.execute(
+                "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+                "       estimated_hours, task_type, completed, completed_at "
+                "FROM deleted_tasks ORDER BY deleted_at DESC, id DESC").fetchall()
         return [{"id": r[0], "name": r[1], "subject": r[2],
                  "deadline": r[3], "deadline_time": r[4],
                  "difficulty": r[5], "estimated_hours": r[6],
                  "task_type": r[7], "completed": bool(r[8]),
-                 "completed_at": r[9]} for r in cur.fetchall()]
+                 "completed_at": r[9]} for r in rows]
 
     def pop_deleted(self, task_id):
         """Load and remove one deleted task row by id. Returns dict or None. O(1)."""
-        cur = self._conn.execute(
-            "SELECT id, name, subject, deadline, deadline_time, difficulty, "
-            "       estimated_hours, task_type, completed, completed_at "
-            "FROM deleted_tasks WHERE id = ?", (task_id,))
-        r = cur.fetchone()
-        if r is None:
-            return None
-        self._conn.execute("DELETE FROM deleted_tasks WHERE id = ?", (task_id,))
-        self._conn.commit()
+        if self._pg_dsn:
+            r = self._pg_exec(
+                "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+                "       estimated_hours, task_type, completed, completed_at "
+                "FROM nextup_deleted_tasks WHERE owner_key = %s AND id = %s",
+                (self._owner, task_id),
+                fetch="one",
+            )
+            if r is None:
+                return None
+            self._pg_exec(
+                "DELETE FROM nextup_deleted_tasks WHERE owner_key = %s AND id = %s",
+                (self._owner, task_id),
+                commit=True,
+            )
+        else:
+            cur = self._conn.execute(
+                "SELECT id, name, subject, deadline, deadline_time, difficulty, "
+                "       estimated_hours, task_type, completed, completed_at "
+                "FROM deleted_tasks WHERE id = ?", (task_id,))
+            r = cur.fetchone()
+            if r is None:
+                return None
+            self._conn.execute("DELETE FROM deleted_tasks WHERE id = ?", (task_id,))
+            self._conn.commit()
         return {"id": r[0], "name": r[1], "subject": r[2],
                 "deadline": r[3], "deadline_time": r[4],
                 "difficulty": r[5], "estimated_hours": r[6],
@@ -161,12 +356,23 @@ class TaskStore:
 
     def remove_deleted(self, task_id):
         """Delete one row from deleted_tasks without returning it. O(1)."""
+        if self._pg_dsn:
+            self._pg_exec(
+                "DELETE FROM nextup_deleted_tasks WHERE owner_key = %s AND id = %s",
+                (self._owner, task_id),
+                commit=True,
+            )
+            return
         self._conn.execute("DELETE FROM deleted_tasks WHERE id = ?", (task_id,))
         self._conn.commit()
 
     def close(self):
-        """Close the SQLite connection."""
-        self._conn.close()
+        """Close the database connection."""
+        if self._pg_dsn:
+            if self._pg_conn is not None:
+                self._pg_conn.close()
+        else:
+            self._conn.close()
 
     def migrate_from_json(self, json_path):
         """One-time import of legacy tasks.json on fresh SQLite startup. O(n)."""
@@ -216,19 +422,79 @@ CREATE TABLE IF NOT EXISTS users (
 """
 
 
+PG_USER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS nextup_users (
+    id          SERIAL  PRIMARY KEY,
+    username    TEXT    NOT NULL UNIQUE,
+    name        TEXT    NOT NULL,
+    program     TEXT    NOT NULL DEFAULT '',
+    year_level  TEXT    NOT NULL DEFAULT '',
+    pw_hash     TEXT    NOT NULL
+);
+"""
+
+
 class UserStore:
-    """SQLite persistence for student accounts (parameterized queries)."""
+    """SQLite / Supabase PostgreSQL persistence for student accounts."""
 
     def __init__(self, db_path):
         self.db_path = db_path
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
-        self._conn.executescript(USER_SCHEMA)
-        self._conn.commit()
+        self._pg_dsn = _postgres_dsn(db_path)
+        if self._pg_dsn:
+            self._pg_conn = None
+            self._pg_connect()
+            self._pg_exec(PG_USER_SCHEMA, commit=True)
+        else:
+            self._conn = sqlite3.connect(db_path, check_same_thread=False)
+            self._conn.executescript(USER_SCHEMA)
+            self._conn.commit()
+
+    def _pg_connect(self):
+        if self._pg_conn is not None:
+            try:
+                self._pg_conn.close()
+            except Exception:
+                pass
+        self._pg_conn = psycopg2.connect(self._pg_dsn)
+
+    def _pg_exec(self, sql, params=(), fetch=None, commit=False):
+        for attempt in range(2):
+            try:
+                with self._pg_conn.cursor() as cur:
+                    cur.execute(sql, params)
+                    res = None
+                    if fetch == "one":
+                        res = cur.fetchone()
+                    elif fetch == "all":
+                        res = cur.fetchall()
+                if commit:
+                    self._pg_conn.commit()
+                return res
+            except (psycopg2.OperationalError, psycopg2.InterfaceError):
+                if attempt == 1:
+                    raise
+                self._pg_connect()
 
     def create_user(self, name, program, year_level, pw_hash):
         """Insert a new student account; raises ValueError if username exists."""
         clean_name = name.strip()
         username = clean_name.lower()
+        if self._pg_dsn:
+            existing = self._pg_exec(
+                "SELECT id FROM nextup_users WHERE username = %s",
+                (username,),
+                fetch="one",
+            )
+            if existing is not None:
+                raise ValueError("An account with that name already exists.")
+            row = self._pg_exec(
+                "INSERT INTO nextup_users (username, name, program, year_level, pw_hash) "
+                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (username, clean_name, program.strip(), year_level.strip(), pw_hash),
+                fetch="one",
+                commit=True,
+            )
+            return self.get_by_id(row[0])
         existing = self._conn.execute(
             "SELECT id FROM users WHERE username = ?", (username,)
         ).fetchone()
@@ -245,10 +511,18 @@ class UserStore:
     def authenticate(self, name):
         """Return (user_dict, pw_hash) for case-insensitive name, or (None, None)."""
         username = name.strip().lower()
-        row = self._conn.execute(
-            "SELECT id, name, program, year_level, pw_hash FROM users WHERE username = ?",
-            (username,),
-        ).fetchone()
+        if self._pg_dsn:
+            row = self._pg_exec(
+                "SELECT id, name, program, year_level, pw_hash "
+                "FROM nextup_users WHERE username = %s",
+                (username,),
+                fetch="one",
+            )
+        else:
+            row = self._conn.execute(
+                "SELECT id, name, program, year_level, pw_hash FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
         if row is None:
             return None, None
         return {
@@ -260,10 +534,17 @@ class UserStore:
 
     def get_by_id(self, user_id):
         """Return user dict by id, or None."""
-        row = self._conn.execute(
-            "SELECT id, name, program, year_level FROM users WHERE id = ?",
-            (user_id,),
-        ).fetchone()
+        if self._pg_dsn:
+            row = self._pg_exec(
+                "SELECT id, name, program, year_level FROM nextup_users WHERE id = %s",
+                (user_id,),
+                fetch="one",
+            )
+        else:
+            row = self._conn.execute(
+                "SELECT id, name, program, year_level FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
         if row is None:
             return None
         return {
@@ -274,4 +555,8 @@ class UserStore:
         }
 
     def close(self):
-        self._conn.close()
+        if self._pg_dsn:
+            if self._pg_conn is not None:
+                self._pg_conn.close()
+        else:
+            self._conn.close()
